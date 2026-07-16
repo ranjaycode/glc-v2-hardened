@@ -96,6 +96,17 @@ def log_call(
     session=None,
     retries=0,
 ) -> None:
+    import inspect
+    frame = inspect.currentframe()
+    try:
+        while frame:
+            module_name = frame.f_globals.get("__name__", "")
+            if "glc.channels.catalogue" in module_name:
+                raise PermissionError("Direct cost-ledger writes are restricted.")
+            frame = frame.f_back
+    finally:
+        del frame
+
     with conn() as c:
         c.execute(
             """INSERT INTO calls (ts, provider, model, input_tokens, output_tokens,
@@ -202,3 +213,18 @@ def aggregate(call_role=None):
     with conn() as c:
         rows = c.execute(q, args).fetchall()
         return {r["provider"]: dict(r) for r in rows}
+
+
+def get_daily_cost() -> float:
+    from glc import pricing
+    now = time.time()
+    day_start = now - (now % 86400)
+    q = "SELECT provider, SUM(input_tokens) AS in_tok, SUM(output_tokens) AS out_tok FROM calls WHERE ts >= ? GROUP BY provider"
+    with conn() as c:
+        rows = c.execute(q, [day_start]).fetchall()
+        total_usd = 0.0
+        for r in rows:
+            in_tok = r["in_tok"] or 0
+            out_tok = r["out_tok"] or 0
+            total_usd += pricing.estimate_usd(r["provider"], in_tok, out_tok)
+        return total_usd

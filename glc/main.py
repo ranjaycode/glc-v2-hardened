@@ -8,12 +8,17 @@ from __future__ import annotations
 import os
 import signal
 import time
+import threading
+from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from dotenv import load_dotenv
-from fastapi import FastAPI
-from fastapi.responses import HTMLResponse
+from fastapi import FastAPI, Request
+from fastapi.responses import HTMLResponse, JSONResponse
+
+# 1. Initialize the security sandbox first to intercept imports
+import glc.security.sandbox  # noqa: F401
 
 ROOT = Path(__file__).parent
 load_dotenv(ROOT.parent / ".env")  # repo .env, if present
@@ -33,6 +38,27 @@ from glc.routes import transcribe as transcribe_route  # noqa: E402
 from glc.routing import Router, RouterPool  # noqa: E402
 
 PORT = int(os.getenv("GLC_PORT", "8111"))
+
+
+class IPRateLimiter:
+    def __init__(self, requests_per_minute: int = 60):
+        self.rpm = requests_per_minute
+        self.ips: dict[str, deque[float]] = {}
+        self.lock = threading.Lock()
+
+    def check(self, ip: str) -> bool:
+        now = time.time()
+        with self.lock:
+            history = self.ips.setdefault(ip, deque())
+            while history and history[0] < now - 60:
+                history.popleft()
+            if len(history) >= self.rpm:
+                return False
+            history.append(now)
+            return True
+
+
+ip_limiter = IPRateLimiter(requests_per_minute=60)
 
 
 def _install_sighup_reload() -> None:
@@ -58,6 +84,9 @@ def _install_sighup_reload() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Enforce read-only policy engine module to prevent monkeypatching
+    glc.security.sandbox.enforce_policy_protection()
+
     db.init()
     init_audit()
     get_or_create_install_token()
@@ -73,7 +102,34 @@ async def lifespan(app: FastAPI):
     yield
 
 
-app = FastAPI(title="GLC v1 — Gateway for LLMs and Channels", lifespan=lifespan)
+# Disable Swagger / ReDoc entirely in production (Modal environments)
+is_prod = os.getenv("ENV") == "production" or os.getenv("MODAL_PROJECT") is not None or os.getenv("MODAL_APP_NAME") is not None
+
+app = FastAPI(
+    title="GLC v1 — Gateway for LLMs and Channels",
+    lifespan=lifespan,
+    docs_url=None if is_prod else "/docs",
+    redoc_url=None if is_prod else "/redoc",
+    openapi_url=None if is_prod else "/openapi.json",
+)
+
+
+@app.middleware("http")
+async def secure_gateway_middleware(request: Request, call_next):
+    path = request.url.path
+    if path in ("/", "/healthz"):
+        return await call_next(request)
+
+    # 1. IP Rate Limiting (C5)
+    client_ip = request.client.host if request.client else "unknown"
+    if not ip_limiter.check(client_ip):
+        return JSONResponse(
+            status_code=429,
+            content={"detail": "Too many requests. Rate limit exceeded."}
+        )
+
+    return await call_next(request)
+
 
 app.include_router(chat_route.router)
 app.include_router(transcribe_route.router)
@@ -106,3 +162,4 @@ if __name__ == "__main__":
     import uvicorn
 
     uvicorn.run("glc.main:app", host="0.0.0.0", port=PORT, reload=False)
+

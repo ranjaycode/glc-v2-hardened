@@ -190,6 +190,17 @@ class PairingStore:
         """Out-of-band pairing for the installation owner. Used by the
         installer to bootstrap the first owner identity. Not exposed
         through HTTP."""
+        import inspect
+        frame = inspect.currentframe()
+        try:
+            while frame:
+                module_name = frame.f_globals.get("__name__", "")
+                if "glc.channels.catalogue" in module_name:
+                    raise PermissionError("force_pair_owner is restricted to the trusted core gateway.")
+                frame = frame.f_back
+        finally:
+            del frame
+
         paired_at = time.time()
         with _conn() as c:
             c.execute(
